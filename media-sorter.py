@@ -1,22 +1,25 @@
-import os, os.path, time, sys, datetime, csv, time, uuid, pprint
+import os, os.path, time, sys, datetime, csv, time, uuid, pprint, json, shutil, subprocess
 from os import close, error, stat
 from PIL import Image
 from PIL.ExifTags import TAGS
 from hachoir.parser import createParser
 from hachoir.metadata import extractMetadata
 from pathlib import Path
-import logging, traceback
+import logging, traceback, io
 import timeit
 import exifread
 from threading import Timer
 from time import sleep
 from periodic import periodic_task
+
+
+## python .\media-sorter.py "SOURCE_FOLDER"
 # import pyheif
 
 # test source and target directories
-sourceDir = "S:\\Renuka\\Renuka-Data\\Personal\\learning\\python\\source\\test\\source"
-targetBaseDir = "S:\\Renuka\\Renuka-Data\\Personal\\learning\\python\\source\\test\\target"
-duplicatesBaseDir = "S:\\Renuka\\Renuka-Data\\Personal\\learning\\python\\source\\test\\target\\duplicates"
+sourceDir = "source"
+targetBaseDir = "target"
+duplicatesBaseDir = os.path.join(targetBaseDir, "duplicates")
 defaultTargetDir = "sorted-media"
 
 # default date format
@@ -45,7 +48,7 @@ videoFormats = ['m4v', 'mov', 'mp4']
 #Log configurations
 loggerName = "media-sorter-log"
 baseLogFileName = loggerName + ".csv"
-logFileHeader = ['Result', 'From', 'To']
+logFileHeader = ['Timestamp', 'Level', 'Message']
 logger = ""
 
 #configuration filename
@@ -58,11 +61,55 @@ recurringDays = []
 specialDays = []
 dateRanges = []
 statsDict = {}
+fileIssues = {}
 
 
 
 def formatMessage(status, source, sourceFile, targetFile="", additonalInfo="", exceptionMsg=""):
     return status + "," + source + "," + sourceFile + "," + targetFile + "," + additonalInfo + "," + exceptionMsg
+
+
+class CsvLogFormatter(logging.Formatter):
+    """Write each log record as a valid CSV row, including exceptions."""
+    def format(self, record):
+        message = record.getMessage()
+        if record.exc_info:
+            message += "\n" + self.formatException(record.exc_info)
+        row = io.StringIO()
+        csv.writer(row).writerow([
+            self.formatTime(record, self.datefmt), record.levelname, message
+        ])
+        return row.getvalue().rstrip("\r\n")
+
+
+def logFailure(operation, filePath, reason, target="", err=None):
+    """Log a failure with unambiguous file/target fields and exception details."""
+    message = "operation={0}; file={1!r}; target={2!r}; reason={3}".format(
+        operation, os.fspath(filePath) if filePath else "", target, reason
+    )
+    if err is not None:
+        message += "; exception={0}: {1}".format(type(err).__name__, err)
+        logger.error(message, exc_info=(type(err), err, err.__traceback__))
+    else:
+        logger.error(message)
+
+
+def recordFileIssue(operation, filePath, reason, target="", err=None):
+    """Keep concise per-file issues in memory for the final leftovers report."""
+    key = os.path.normcase(os.path.abspath(os.fspath(filePath)))
+    detail = "{0}: {1}".format(operation, reason)
+    if target:
+        detail += "; target={0!r}".format(target)
+    if err is not None:
+        detail += "; {0}: {1}".format(type(err).__name__, err)
+    issues = fileIssues.setdefault(key, [])
+    if detail not in issues:
+        issues.append(detail)
+
+
+def clearFileIssues(filePath):
+    key = os.path.normcase(os.path.abspath(os.fspath(filePath)))
+    fileIssues.pop(key, None)
 
 def setupLogging():
     logFileName = datetime.datetime.now().strftime(dateTimeFormat) + "-" + baseLogFileName
@@ -74,10 +121,14 @@ def setupLogging():
     logger.setLevel(logging.DEBUG) # log all escalated at and above DEBUG
 
      # create a formatter and set the formatter for the handler.
-    formatter = logging.Formatter('%(asctime)s,%(levelname)s,%(message)s')
+    formatter = CsvLogFormatter()
+
+    # Add a header so the log can be opened as a useful CSV report.
+    with open(logFile, 'w', newline='', encoding='utf-8') as headerFile:
+        csv.writer(headerFile).writerow(logFileHeader)
 
     # add a file handler
-    fh = logging.FileHandler(logFile)
+    fh = logging.FileHandler(logFile, encoding='utf-8')
     fh.setLevel(logging.DEBUG) # ensure all messages are logged to file
     fh.setFormatter(formatter)
     logger.addHandler(fh)
@@ -104,7 +155,6 @@ def getImageExif(filePath):
         with Image.open(filePath) as im:
             exif =  im._getexif()
             if exif is None:
-                logger.error(formatMessage("FAILURE", "getImageExif.Image.exif.None", filePath, "", "image has no exif information"))  
                 return date_taken
             tag = -1
             if DATE_TIME_ORIGINAL_TAG in exif:
@@ -120,10 +170,9 @@ def getImageExif(filePath):
                     datestr =''.join(datestr.split('\x00'))                
                 date_taken  = datetime.datetime.strptime(datestr, "%Y:%m:%d %H:%M:%S")
             else:
-                logger.error(formatMessage("FAILURE", "getImageExif.Image.exif.None", filePath, "", "image has exif information but neither 'DateTimeOriginal' nor 'DateTimeDigitized' present in exif"))  
                 return date_taken
     except Exception as err:
-        logger.error(formatMessage("FAILURE", "getImageExif.Image.Exception", filePath, "", "unable to read exif information", format(err.with_traceback)))  
+        recordFileIssue("getImageExif", filePath, "unable to read EXIF", err=err)
         statsDict["totalMissingExif"] += 1
         # print(traceback.print_exc())
     return date_taken
@@ -131,47 +180,122 @@ def getImageExif(filePath):
 # extracts exif info from image files (heic)
 def getHeicExif(filePath):
     date_taken = ""
-    with open(filePath, 'rb') as heicFile:
-        try:
+    try:
+        with open(filePath, 'rb') as heicFile:
             tags = exifread.process_file(heicFile)
             if heicDateTimeKey in tags.keys():                
                 date_taken= datetime.datetime.strptime(str(tags[heicDateTimeKey]), "%Y:%m:%d %H:%M:%S")
-        except:
-            logger.error(formatMessage("FAILURE", "exifread.process_file", filePath, "", "exception while reading exif information", ""))
+    except Exception as err:
+        recordFileIssue("getHeicExif", filePath, "unable to read HEIC EXIF", err=err)
            
     return date_taken
 
 # extracts exif info from movie files ('m4v', 'mov', 'mp4')
+def getExifToolVideoDate(filePath):
+    """Read QuickTime creation tags using ExifTool, if it is installed."""
+    exifTool = shutil.which("exiftool") or shutil.which("exiftool.exe")
+    if not exifTool:
+        # Also check the per-user install location used by the Windows setup.
+        localAppData = os.environ.get("LOCALAPPDATA", "")
+        if localAppData:
+            candidate = os.path.join(localAppData, "Programs", "ExifTool", "ExifTool.exe")
+            if os.path.isfile(candidate):
+                exifTool = candidate
+    if not exifTool:
+        raise FileNotFoundError("ExifTool was not found on PATH")
+
+    result = subprocess.run(
+        [exifTool, "-json", "-G1", "-s", "-api", "QuickTimeUTC=1",
+         "-time:all", os.fspath(filePath)],
+        capture_output=True, text=True, timeout=60
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "ExifTool could not read the file")
+
+    records = json.loads(result.stdout)
+    if not records:
+        return ""
+
+    # QuickTime/Apple capture tags first; leave filesystem timestamps to get_dates().
+    preferredTags = (
+        "Keys:CreationDate", "QuickTime:CreateDate", "QuickTime:MediaCreateDate",
+        "QuickTime:TrackCreateDate", "QuickTime:ContentCreateDate",
+        "QuickTime:DateTimeOriginal",
+    )
+    tags = records[0]
+    values = []
+    for preferredTag in preferredTags:
+        for tag, value in tags.items():
+            if tag.lower() == preferredTag.lower() and value:
+                values.append(value)
+    for tag, value in tags.items():
+        if tag.split(":")[-1].lower() in ("createdate", "mediacreatedate", "trackcreatedate", "contentcreatedate", "datetimeoriginal") and value:
+            if value not in values:
+                values.append(value)
+
+    for value in values:
+        value = str(value).strip()
+        if value.startswith("UTC "):
+            value = value[4:]
+        try:
+            parsedDate = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            parsedDate = None
+            for dateFormat in ("%Y:%m:%d %H:%M:%S", "%Y:%m:%d %H:%M:%S%z"):
+                try:
+                    parsedDate = datetime.datetime.strptime(value, dateFormat)
+                    break
+                except ValueError:
+                    pass
+        if parsedDate:
+            if parsedDate.tzinfo is not None:
+                parsedDate = parsedDate.astimezone().replace(tzinfo=None)
+            if parsedDate != datetime.datetime(1904, 1, 1):
+                return parsedDate
+    return ""
+
+
 def getVideoExif(filePath):
-    date_taken = ""
+    exifToolIssue = "ExifTool found no usable QuickTime creation date"
+    exifToolException = None
+    try:
+        date_taken = getExifToolVideoDate(filePath)
+        if date_taken:
+            return date_taken
+    except Exception as err:
+        exifToolIssue = "ExifTool could not read video metadata"
+        exifToolException = err
+
+    hachoirIssue = "Hachoir found no usable creation date"
     try:
         parser = createParser(filePath)
-        if not parser:
-            logger.error(formatMessage("FAILURE", "getVideoExif.hachoir.parser", filePath, "", "Unable to create parser. Unable to read exif information"))
-            statsDict["totalMissingExif"] += 1
-            return date_taken
-
-        with parser:
-            try:
+        if parser:
+            with parser:
                 metadata = extractMetadata(parser)
-            except Exception as err:
-                logger.error(formatMessage("FAILURE", "getVideoExif.hachoir.parser", filePath, "", "exception while reading exif information", format(err)))
-                statsDict["totalMissingExif"] += 1
-                metadata = None
-        if metadata:
-            date_taken = metadata.get('creation_date')
+            date_taken = metadata.get('creation_date') if metadata else None
+            if date_taken and date_taken != datetime.datetime(1904, 1, 1):
+                return date_taken - UTC_OFFSET_TIMEDELTA
             if date_taken == datetime.datetime(1904, 1, 1):
-                logger.warning(formatMessage("WARNING", "getVideoExif", filePath, "", "invalid exif information (1904/01/01). ignoring it", ""))
-                date_taken = ""
+                hachoirIssue = "Hachoir returned invalid creation date 1904-01-01"
+            elif metadata:
+                hachoirIssue = "Hachoir metadata has no creation_date"
             else:
-                date_taken = date_taken - UTC_OFFSET_TIMEDELTA
+                hachoirIssue = "Hachoir returned no metadata"
         else:
-            logger.error(formatMessage("FAILURE",  filePath, "", "unable to read metadata"))    
-           
+            hachoirIssue = "Hachoir could not create a parser"
     except Exception as err:
-        logger.error(formatMessage("FAILURE", "getVideoExif.createParser.Exception", filePath, "", "unable to create parser", format(err)))  
-  
-    return date_taken
+        hachoirIssue = "Hachoir failed to parse video"
+        hachoirException = err
+    else:
+        hachoirException = None
+
+    statsDict["totalMissingExif"] += 1
+    recordFileIssue(
+        "getVideoExif", filePath,
+        exifToolIssue + "; " + hachoirIssue,
+        err=exifToolException or hachoirException
+    )
+    return ""
 
 
 # extracts dates from the media files. We retrive creation date, modification and date taken
@@ -179,8 +303,20 @@ def get_dates(filePath, fileName):
     dates = {}
     # logger = logging.getLogger(loggerName)
     # print(filePath)
-    dates["creation_date"]  = datetime.datetime.strptime(time.ctime(os.path.getctime(filePath)), "%c")
-    dates["modification_date"]  = datetime.datetime.strptime(time.ctime(os.path.getmtime(filePath)), "%c")
+    #dates["creation_date"]  = datetime.datetime.strptime(time.ctime(os.path.getctime(filePath)), "%c")
+    #dates["modification_date"]  = datetime.datetime.strptime(time.ctime(os.path.getmtime(filePath)), "%c")
+    #codex suggested changes to above two lines
+    # Some files or filesystem providers can reject timestamp queries on Windows.
+    # Keep processing the file and record which timestamp could not be read.
+    for dateKey, timestampGetter in (
+        ("creation_date", os.path.getctime),
+        ("modification_date", os.path.getmtime),
+    ):
+        try:
+            dates[dateKey] = datetime.datetime.fromtimestamp(timestampGetter(filePath))
+        except OSError as err:
+            dates[dateKey] = ""
+            recordFileIssue("get_dates." + dateKey, filePath, "unable to read file timestamp", err=err)
     dates["date_taken"] = ""
    
    # for supported image files lets extract exif information
@@ -195,12 +331,11 @@ def get_dates(filePath, fileName):
         dates["date_taken"] = getVideoExif(filePath)
     #everything else just defaults to creation date
     else:
-        logger.info(formatMessage("Information", "get_dates", filePath, "", "EXIF NOT SUPPORTED"))
         statsDict["totalMissingExif"] += 1
     
     if dates["date_taken"] == datetime.datetime(1904, 1, 1):
         #invalid exif information. ignore it
-        logger.warning(formatMessage("WARNING", "get_dates", filePath, "", "invalid exif information (1904/01/01). ignoring it", ""))  
+        recordFileIssue("get_dates", filePath, "invalid EXIF date 1904-01-01")
         dates["date_taken"] = ""
        
     return dates
@@ -208,12 +343,12 @@ def get_dates(filePath, fileName):
 def checkAndMoveFile(filePath, target):
     try:
         Path(filePath).rename(target)
-        logger.info(formatMessage("SUCCESS", "checkAndMoveFile", filePath, target))  
+        statsDict["totalMoveSuccess"] += 1
+        clearFileIssues(filePath)
     except FileExistsError as fileExists:
         return False, "FileExistsError"
     except Exception as err:
-        statsDict["totalFailures"] += 1
-        logger.error(formatMessage("FAILURE", "checkAndMoveFile.move.Exception", filePath, target, "unable to process file", format(err)))
+        recordFileIssue("checkAndMoveFile", filePath, "unable to move file", target=target, err=err)
         return False, "EXCEPTION"
     return True, "SUCCESS"
 
@@ -232,13 +367,11 @@ def createDuplicateFileName(fileName):
 def moveFile(filePath, file, dirName, mediaDateTime, addMediaDateTimeToFolderName, additionalFolderPrefix=""):
 
     dirName = dirName.strip()
-    dirName = dirName.title()
-    dirName = dirName.replace(' ', '-')
     if(addMediaDateTimeToFolderName):
-       dirName =  mediaDateTime.strftime(dateFormat) + "-" + dirName
+       dirName =  mediaDateTime.strftime(dateFormat) + " " + dirName
 
     if additionalFolderPrefix != "":
-        dirName = additionalFolderPrefix + "-" + dirName
+        dirName = additionalFolderPrefix + " " + dirName
     # if the file is the file which was sorted earlier by us as duplicate, then move it to 
     # duplicates folder again
     monthName = mediaDateTime.strftime("%m") + "-" + mediaDateTime.strftime("%b")
@@ -270,11 +403,14 @@ def moveFile(filePath, file, dirName, mediaDateTime, addMediaDateTimeToFolderNam
                     # yeah. the file exists there too. lets jus add date time stamp to file name and try again
                     target = createDuplicateFileName(target)
                     moveSuccess, errorCode = checkAndMoveFile(filePath, target)
-                    if not moveSuccess:
-                        #failed again . log and move on
-                        logger.error(formatMessage("FAILURE", "moveFile.move.Exception", filePath, target, "unable to process file", "Exception logged already"))
-                    
-                
+                    if not moveSuccess and errorCode == "FileExistsError":
+                        recordFileIssue(
+                            "moveFile", filePath,
+                            "duplicate file name still exists after UUID retry",
+                            target=target
+                        )
+
+    return moveSuccess
 
 # generic date comparer method. It will compare dates in MM/DD format by default
 # if includeYearsInComparison set to True it will use the date format YYYY/MM/DD 
@@ -313,23 +449,20 @@ def sortRecurringAndSpecialDayFiles(root, file, filePath, dates, isSpecialDay):
         # check if exif date taken falls in our range
         poiDay = checkDay(dateList, dates["date_taken"], isSpecialDay)
         if(len(poiDay) > 0):
-            moveFile(filePath, file, poiDay[0]['dirName'], dates["date_taken"], True)
-            return True
+            return moveFile(filePath, file, poiDay[0]['dirName'], dates["date_taken"], True)
     else :
         # no exif date taken data. Lets try creation date and modification date
         # check for creation date
         poiDay = checkDay(dateList, dates["creation_date"], isSpecialDay)
         if(len(poiDay) > 0):        
-            moveFile(filePath, file, poiDay[0]['dirName'], dates["creation_date"], True)
-            return True
+            return moveFile(filePath, file, poiDay[0]['dirName'], dates["creation_date"], True)
     
         #finally check for modification date
         poiDay = checkDay(dateList, dates["modification_date"], isSpecialDay)
         if(len(poiDay) > 0):
-            moveFile(filePath, file, poiDay[0]['dirName'], dates["modification_date"], True)
-            return True
+            return moveFile(filePath, file, poiDay[0]['dirName'], dates["modification_date"], True)
     
-    return False
+    return None
 
 
 
@@ -366,7 +499,7 @@ def sortOnRange(root, file, filePath, dates):
         dateRange = isInRange(dateRanges, dates["date_taken"])
         if(len(dateRange) == 0):
             #exif date taken does not fall in range. Return false
-            return False
+            return None
     else:
         # no exif date taken data. Lets try creation date and modification date
         dateRange = isInRange(dateRanges, dates["creation_date"])
@@ -380,13 +513,12 @@ def sortOnRange(root, file, filePath, dates):
                 # msg = msg + " and " + str(dates["modification_date"])
                 # msg = msg + " not in range"
                 # logger.info(formatMessage("INFO", "sortOnRange", filePath, "", msg))
-                return False
+                return None
 
     # one of either exif date taken, creation date or modification date is within given range        
-    preFix = dateRange[0]["rangeStart"].strftime(dateFormat) + "---" + dateRange[0]["rangeEnd"].strftime(dateFormat)
+    preFix = dateRange[0]["rangeStart"].strftime(dateFormat) + " to " + dateRange[0]["rangeEnd"].strftime(dateFormat)
     # logger.info(formatMessage("INFO", "sortOnRange", filePath,"", "sorting by range"))
-    moveFile(filePath, file, dateRange[0]['dirName'], dateRange[0]["rangeStart"], False,  preFix)       
-    return True
+    return moveFile(filePath, file, dateRange[0]['dirName'], dateRange[0]["rangeStart"], False, preFix)
 
 
 
@@ -398,20 +530,23 @@ def sortByDate(root, file, filePath, dates):
     # we just move the file to a folder named with format YYYY-MM 
     # named after either date taken or created 
     if(dates["date_taken"] != ""):        
-        moveFile(filePath, file, dates["date_taken"].strftime(dateYearMonthFormat), dates["date_taken"], False )
-        statsDict["totalProcessedOnExifDate"] += 1
+        moveSuccess = moveFile(filePath, file, dates["date_taken"].strftime(dateYearMonthFormat), dates["date_taken"], False )
+        if moveSuccess:
+            statsDict["totalProcessedOnExifDate"] += 1
+        return moveSuccess
     elif(dates["creation_date"] != ""): 
-        moveFile(filePath, file, dates["creation_date"].strftime(dateYearMonthFormat), dates["creation_date"], False)
-        statsDict["totalProcessedOnCreationDate"] += 1
+        moveSuccess = moveFile(filePath, file, dates["creation_date"].strftime(dateYearMonthFormat), dates["creation_date"], False)
+        if moveSuccess:
+            statsDict["totalProcessedOnCreationDate"] += 1
+        return moveSuccess
     elif(dates["modification_date"] != ""): 
-        moveFile(filePath, file, dates["modification_date"].strftime(dateYearMonthFormat),  dates["modification_date"])
-        statsDict["totalProcessedOnModifiedDate"] += 1
+        moveSuccess = moveFile(filePath, file, dates["modification_date"].strftime(dateYearMonthFormat), dates["modification_date"], False)
+        if moveSuccess:
+            statsDict["totalProcessedOnModifiedDate"] += 1
+        return moveSuccess
     else:
-        logger.error(formatMessage("FAILURE", "sortByDate", filePath, "", "ERROR - CAN'T BE SORTED"))
-        statsDict["totalFailures"] += 1
-        
+        recordFileIssue("sortByDate", filePath, "no usable EXIF, creation, or modification date")
         return False    
-    return True
 
 
 def removeEmptyDirs(sourceDir):
@@ -420,8 +555,8 @@ def removeEmptyDirs(sourceDir):
         try:
             os.rmdir(folder[0])
             logger.info(formatMessage("INFORMATION", "removeEmptyDirs", folder[0], "", "Empty folder deleted"))
-        except OSError as error: 
-            logger.error(formatMessage("ERROR-DIRECTORY", "removeEmptyDirs", folder[0], "", "Cannot delete folder"))
+        except OSError as error:
+            logFailure("removeEmptyDirs", folder[0], "cannot remove directory", err=error)
 
 
 
@@ -429,28 +564,110 @@ def removeEmptyDirs(sourceDir):
 def processMedia(configFile, useConfigFile):
 
      for root, subdirs, files in os.walk(sourceDir):
-        for file in os.listdir(root):
+        statsDict["totalDirProcessed"] += len(subdirs)
+        # Do not revisit output files when the target is inside the source tree.
+        subdirs[:] = [directory for directory in subdirs
+                      if not isPathWithin(os.path.join(root, directory), targetBaseDir)]
+        for file in files:
             filePath = os.path.join(root, file)
-            if os.path.isdir(filePath) :
-                statsDict["totalDirProcessed"] += 1
-            if os.path.isfile(filePath) and filePath != configFile:
+            if filePath != configFile:
                 statsDict["totalFilesProcessed"] += 1
-                dates = get_dates(filePath, file)
-                #print(file)
-                #print(dates)
-                if useConfigFile :
-                    if(moveBySpecialDay(root, file, filePath, dates)):
-                        statsDict["totalSortedOnSpecialDate"] += 1
-                        continue
-                    if(moveByRecurringDay(root, file, filePath, dates)):
-                        statsDict["totalSortedOnRecurringDate"] += 1
-                        continue
-                    if(sortOnRange(root, file, filePath, dates)):
-                        statsDict["totalSortedOnRange"] += 1
-                        continue           
-                if(sortByDate(root, file, filePath, dates)):
-                    statsDict["totalSortedOnDate"] += 1
-                    continue  
+                try:
+                    dates = get_dates(filePath, file)
+                    #print(file)
+                    #print(dates)
+                    if useConfigFile:
+                        result = moveBySpecialDay(root, file, filePath, dates)
+                        if result is not None:
+                            if result:
+                                statsDict["totalSortedOnSpecialDate"] += 1
+                            continue
+                        result = moveByRecurringDay(root, file, filePath, dates)
+                        if result is not None:
+                            if result:
+                                statsDict["totalSortedOnRecurringDate"] += 1
+                            continue
+                        result = sortOnRange(root, file, filePath, dates)
+                        if result is not None:
+                            if result:
+                                statsDict["totalSortedOnRange"] += 1
+                            continue
+                    if sortByDate(root, file, filePath, dates):
+                        statsDict["totalSortedOnDate"] += 1
+                except Exception as err:
+                    recordFileIssue("processMedia", filePath, "unexpected error while processing file", err=err)
+
+
+def isPathWithin(path, parent):
+    """Return True when path is parent or one of its descendants."""
+    try:
+        path = os.path.normcase(os.path.abspath(os.fspath(path)))
+        parent = os.path.normcase(os.path.abspath(os.fspath(parent)))
+        return os.path.commonpath([path, parent]) == parent
+    except (OSError, ValueError):
+        return False
+
+
+def collectLeftoverFiles(sourceDir, configFile):
+    leftovers = []
+    for root, subdirs, files in os.walk(sourceDir):
+        subdirs[:] = [directory for directory in subdirs
+                      if not isPathWithin(os.path.join(root, directory), targetBaseDir)]
+        for file in files:
+            filePath = os.path.join(root, file)
+            if filePath == configFile:
+                continue
+            key = os.path.normcase(os.path.abspath(filePath))
+            reasons = fileIssues.get(key, [])
+            if not reasons:
+                reasons = ["No failure was recorded; file may have been skipped or changed during processing"]
+            leftovers.append((filePath, reasons))
+    return leftovers
+
+
+def printLeftoverSummary(leftovers):
+    lines = [
+        "Files successfully moved: {0}".format(statsDict["totalMoveSuccess"]),
+        "Files failed to move / left in source: {0}".format(len(leftovers)),
+    ]
+    if leftovers:
+        for filePath, reasons in leftovers:
+            lines.append("FILE: {0}".format(filePath))
+            lines.extend("  REASON: {0}".format(reason) for reason in reasons)
+    else:
+        lines.append("No files were left behind.")
+
+    summary = "\n".join(lines)
+    print("\n" + summary + "\n")
+    logger.info(summary)
+
+
+def parseConfigDate(value):
+    """Parse dated config fields in year-first or US month-first slash format."""
+    value = (value or "").strip()
+    for dateFormat in (configYMDFormat, "%m/%d/%Y"):
+        try:
+            return datetime.datetime.strptime(value, dateFormat)
+        except ValueError:
+            pass
+    raise ValueError(
+        "Invalid configuration date {0!r}; expected YYYY/MM/DD or MM/DD/YYYY".format(value)
+    )
+
+
+def parseRecurringDate(value):
+    """Parse recurring dates with or without a year; recurring matching uses month/day."""
+    try:
+        return parseConfigDate(value)
+    except ValueError:
+        value = (value or "").strip()
+        try:
+            # Use a leap year so February 29 remains a valid recurring date.
+            return datetime.datetime.strptime("2000/" + value, "%Y/" + configMDFormat)
+        except ValueError:
+            raise ValueError(
+                "Invalid recurring date {0!r}; expected MM/DD, YYYY/MM/DD, or MM/DD/YYYY".format(value)
+            )
 
 # reads configuration file and sets up internal data structures
 def readConfiguration():
@@ -476,22 +693,23 @@ def readConfiguration():
             if "type" in line:
                 if line['type'] == 'recurringDay':
                     recurringDay = {}
-                    day = datetime.datetime.strptime(line['from'], configMDFormat)
+                    # The year is accepted for convenience but ignored by recurring matching.
+                    day = parseRecurringDate(line['from'])
                     recurringDay['day'] = day
                     recurringDay['dirName'] = line['dirName']
                     recurringDays.append(recurringDay)
                 elif line['type'] == 'specialDay':
                     specialDay = {}
-                    day = datetime.datetime.strptime(line['from'], configYMDFormat)
+                    day = parseConfigDate(line['from'])
                     specialDay['day'] = day
                     specialDay['dirName'] = line['dirName']
                     specialDays.append(specialDay)
                 elif line['type'] == 'range':
                     dataRange = {}
-                    rangeStart = datetime.datetime.strptime(line['from'], configYMDFormat)
+                    rangeStart = parseConfigDate(line['from'])
                     dataRange['rangeStart'] = rangeStart
                     # To has to be until the end of the specified day. 
-                    temp = datetime.datetime.strptime(line['to'], configYMDFormat)                    
+                    temp = parseConfigDate(line['to'])
                     rangeEnd = datetime.datetime(temp.year, temp.month, temp.day, 23, 59, 59)
              
                     dataRange['rangeEnd'] = rangeEnd
@@ -512,9 +730,9 @@ def printHelp():
     print("This scripts sorts your media based on the data provided in the configuration file 'days.csv'\n")
     print("days.csv format is simple. It is a csv file with four columns 'type', 'from', 'to', 'dirName'\n")
     print("type indicate what kind of entry particular line is. Allowe values or 'recurringDay', 'specialDay' and 'range'")
-    print("\ntype 'recurringDay' requires only from column with date fromat MM/DD. All files with any one of date taken, creation or modification date are moved to its own directory with name provided in 'dirName' column prepended by its year")
-    print("\ntype 'specialDay' requires only from column with date fromat YYYY/MM/DD. All files with any one of date taken, creation or modification date are moved to its own directory with name provided in 'dirName' column")
-    print("\ntype 'range' requires from and to column with date fromat YYYY/MM/DD. All files with any one of date taken, creation or modification date (exif_date > creation_date > modification_date) falling within the given range are moved to its own directory with name provided in 'dirName' column\n")
+    print("\ntype 'recurringDay' requires only from column with date format MM/DD, YYYY/MM/DD, or MM/DD/YYYY. Any supplied year is ignored; the day recurs each year. All files with any one of date taken, creation or modification date are moved to its own directory with name provided in 'dirName' column prepended by its year")
+    print("\ntype 'specialDay' requires only from column with date format YYYY/MM/DD or MM/DD/YYYY. All files with any one of date taken, creation or modification date are moved to its own directory with name provided in 'dirName' column")
+    print("\ntype 'range' requires from and to column with date format YYYY/MM/DD or MM/DD/YYYY. All files with any one of date taken, creation or modification date (exif_date > creation_date > modification_date) falling within the given range are moved to its own directory with name provided in 'dirName' column\n")
     print("     usage:")
     print("     media-sorter <source-directory> <target-directory>")
     print("     <source-directory> defaults to current directory")
@@ -547,6 +765,8 @@ def init():
     "totalFilesProcessed": 0,
     "totalDirProcessed":0,
     "totalFailures" : 0,
+    "totalMoveSuccess" : 0,
+    "totalMoveFailed" : 0,
     "totalMissingExif" : 0,
     "totalDuplicates" : 0,
     "totalProcessedOnExifDate" : 0,
@@ -585,11 +805,11 @@ def printStatistics():
     print(msg)
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
 
-    msg = "successfully sorted - {0}".format(statsDict["totalFilesProcessed"] - statsDict["totalFailures"])
+    msg = "successfully moved - {0}".format(statsDict["totalMoveSuccess"])
     print(msg)
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
 
-    msg = "sorting failures - {0}".format(statsDict["totalFailures"])
+    msg = "failed to move / left in source - {0}".format(statsDict["totalMoveFailed"])
     print(msg)
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
 
@@ -674,9 +894,15 @@ if __name__ == "__main__":
     else:
         processMedia(configFile, useConfigFile)
 
-    
+    # Count and report actual files still in the source, rather than move attempts.
+    leftoverFiles = collectLeftoverFiles(sourceDir, configFile)
+    statsDict["totalFailures"] = len(leftoverFiles)
+    statsDict["totalMoveFailed"] = len(leftoverFiles)
+
     #print statistics
     printStatistics()
+    # Print and log the detailed leftover list after the standard statistics.
+    printLeftoverSummary(leftoverFiles)
     #remove all empty source folders
     removeEmptyDirs(sourceDir)
     #copy configfile to target directory so we know what configuration was used to sort media
