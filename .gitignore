@@ -133,3 +133,7 @@ backup.py
 profile_data
 baseDays.csv
 baseDays-1.csv
+
+# Personal sorter configuration and logs can contain private dates and file paths.
+media-sorter-config.csv
+*-media-sorter-log.csv
