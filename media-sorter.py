@@ -1,4 +1,5 @@
 import os, os.path, time, sys, datetime, csv, time, uuid, pprint, json, shutil, subprocess
+from functools import lru_cache
 from os import close, error, stat
 from PIL import Image
 from PIL.ExifTags import TAGS
@@ -53,6 +54,7 @@ logger = ""
 
 #configuration filename
 configFileName = "media-sorter-config.csv"
+mediaBatchSize = 512
 #configuration file with full path
 configFile = ""
 
@@ -62,6 +64,7 @@ specialDays = []
 dateRanges = []
 statsDict = {}
 fileIssues = {}
+targetDirectoryCache = set()
 
 
 
@@ -110,6 +113,141 @@ def recordFileIssue(operation, filePath, reason, target="", err=None):
 def clearFileIssues(filePath):
     key = os.path.normcase(os.path.abspath(os.fspath(filePath)))
     fileIssues.pop(key, None)
+
+
+@lru_cache(maxsize=1)
+def findExifTool():
+    """Resolve ExifTool once instead of searching PATH for every video."""
+    exifTool = shutil.which("exiftool") or shutil.which("exiftool.exe")
+    if not exifTool:
+        localAppData = os.environ.get("LOCALAPPDATA", "")
+        if localAppData:
+            candidate = os.path.join(localAppData, "Programs", "ExifTool", "ExifTool.exe")
+            if os.path.isfile(candidate):
+                exifTool = candidate
+    return exifTool
+
+
+def parseExifToolDate(tags):
+    """Select and parse the preferred QuickTime creation date from one JSON record."""
+    preferredTags = (
+        "Keys:CreationDate", "QuickTime:CreateDate", "QuickTime:MediaCreateDate",
+        "QuickTime:TrackCreateDate", "QuickTime:ContentCreateDate",
+        "QuickTime:DateTimeOriginal",
+    )
+    values = []
+    for preferredTag in preferredTags:
+        for tag, value in tags.items():
+            if tag.lower() == preferredTag.lower() and value:
+                values.append(value)
+    for tag, value in tags.items():
+        if tag.split(":")[-1].lower() in (
+            "createdate", "mediacreatedate", "trackcreatedate",
+            "contentcreatedate", "datetimeoriginal"
+        ) and value and value not in values:
+            values.append(value)
+
+    for value in values:
+        value = str(value).strip()
+        if value.startswith("UTC "):
+            value = value[4:]
+        try:
+            parsedDate = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            parsedDate = None
+            for dateFormat in ("%Y:%m:%d %H:%M:%S", "%Y:%m:%d %H:%M:%S%z"):
+                try:
+                    parsedDate = datetime.datetime.strptime(value, dateFormat)
+                    break
+                except ValueError:
+                    pass
+        if parsedDate:
+            if parsedDate.tzinfo is not None:
+                parsedDate = parsedDate.astimezone().replace(tzinfo=None)
+            if parsedDate != datetime.datetime(1904, 1, 1):
+                return parsedDate
+    return ""
+
+
+def chunkVideoPaths(filePaths, maxFiles=100, maxArgumentChars=18000):
+    """Keep multi-file ExifTool commands below Windows command-line limits."""
+    batch = []
+    argumentChars = 0
+    for filePath in filePaths:
+        filePath = os.fspath(filePath)
+        nextChars = len(filePath) + 3
+        if batch and (len(batch) >= maxFiles or argumentChars + nextChars > maxArgumentChars):
+            yield batch
+            batch = []
+            argumentChars = 0
+        batch.append(filePath)
+        argumentChars += nextChars
+    if batch:
+        yield batch
+
+
+def getExifToolVideoDates(filePaths):
+    """Read video dates in batches, returning results keyed by normalized path."""
+    filePaths = list(filePaths)
+    if not filePaths:
+        return {}
+
+    if "totalVideoFiles" in statsDict:
+        statsDict["totalVideoFiles"] += len(filePaths)
+    exifTool = findExifTool()
+    if not exifTool:
+        err = FileNotFoundError("ExifTool was not found on PATH")
+        return {
+            os.path.normcase(os.path.abspath(path)):
+                ("", "ExifTool was not found on PATH", err)
+            for path in filePaths
+        }
+
+    results = {}
+    for batch in chunkVideoPaths(filePaths):
+        started = time.perf_counter()
+        try:
+            result = subprocess.run(
+                [exifTool, "-json", "-G1", "-s", "-api", "QuickTimeUTC=1",
+                 "-time:all"] + batch,
+                capture_output=True, text=True, timeout=120
+            )
+            records = json.loads(result.stdout or "[]")
+            if not isinstance(records, list):
+                raise ValueError("ExifTool returned an unexpected JSON structure")
+            batchError = None
+            if result.returncode != 0:
+                batchError = RuntimeError(result.stderr.strip() or "ExifTool batch returned an error")
+
+            for record in records:
+                sourceFile = record.get("SourceFile")
+                if not sourceFile:
+                    continue
+                key = os.path.normcase(os.path.abspath(sourceFile))
+                dateTaken = parseExifToolDate(record)
+                if dateTaken:
+                    results[key] = (dateTaken, "", None)
+                else:
+                    results[key] = (
+                        "", "ExifTool found no usable QuickTime creation date", batchError
+                    )
+
+            for filePath in batch:
+                key = os.path.normcase(os.path.abspath(filePath))
+                if key not in results:
+                    results[key] = (
+                        "", "ExifTool returned no metadata record for this file", batchError
+                    )
+        except Exception as err:
+            for filePath in batch:
+                key = os.path.normcase(os.path.abspath(filePath))
+                results[key] = ("", "ExifTool batch metadata request failed", err)
+        finally:
+            if "exifToolBatchCount" in statsDict:
+                statsDict["exifToolBatchCount"] += 1
+                statsDict["exifToolSeconds"] += time.perf_counter() - started
+
+    return results
 
 def setupLogging():
     logFileName = datetime.datetime.now().strftime(dateTimeFormat) + "-" + baseLogFileName
@@ -193,14 +331,7 @@ def getHeicExif(filePath):
 # extracts exif info from movie files ('m4v', 'mov', 'mp4')
 def getExifToolVideoDate(filePath):
     """Read QuickTime creation tags using ExifTool, if it is installed."""
-    exifTool = shutil.which("exiftool") or shutil.which("exiftool.exe")
-    if not exifTool:
-        # Also check the per-user install location used by the Windows setup.
-        localAppData = os.environ.get("LOCALAPPDATA", "")
-        if localAppData:
-            candidate = os.path.join(localAppData, "Programs", "ExifTool", "ExifTool.exe")
-            if os.path.isfile(candidate):
-                exifTool = candidate
+    exifTool = findExifTool()
     if not exifTool:
         raise FileNotFoundError("ExifTool was not found on PATH")
 
@@ -215,56 +346,23 @@ def getExifToolVideoDate(filePath):
     records = json.loads(result.stdout)
     if not records:
         return ""
-
-    # QuickTime/Apple capture tags first; leave filesystem timestamps to get_dates().
-    preferredTags = (
-        "Keys:CreationDate", "QuickTime:CreateDate", "QuickTime:MediaCreateDate",
-        "QuickTime:TrackCreateDate", "QuickTime:ContentCreateDate",
-        "QuickTime:DateTimeOriginal",
-    )
-    tags = records[0]
-    values = []
-    for preferredTag in preferredTags:
-        for tag, value in tags.items():
-            if tag.lower() == preferredTag.lower() and value:
-                values.append(value)
-    for tag, value in tags.items():
-        if tag.split(":")[-1].lower() in ("createdate", "mediacreatedate", "trackcreatedate", "contentcreatedate", "datetimeoriginal") and value:
-            if value not in values:
-                values.append(value)
-
-    for value in values:
-        value = str(value).strip()
-        if value.startswith("UTC "):
-            value = value[4:]
-        try:
-            parsedDate = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            parsedDate = None
-            for dateFormat in ("%Y:%m:%d %H:%M:%S", "%Y:%m:%d %H:%M:%S%z"):
-                try:
-                    parsedDate = datetime.datetime.strptime(value, dateFormat)
-                    break
-                except ValueError:
-                    pass
-        if parsedDate:
-            if parsedDate.tzinfo is not None:
-                parsedDate = parsedDate.astimezone().replace(tzinfo=None)
-            if parsedDate != datetime.datetime(1904, 1, 1):
-                return parsedDate
-    return ""
+    return parseExifToolDate(records[0])
 
 
-def getVideoExif(filePath):
+def getVideoExif(filePath, exifToolResult=None):
     exifToolIssue = "ExifTool found no usable QuickTime creation date"
     exifToolException = None
-    try:
-        date_taken = getExifToolVideoDate(filePath)
-        if date_taken:
-            return date_taken
-    except Exception as err:
-        exifToolIssue = "ExifTool could not read video metadata"
-        exifToolException = err
+    if exifToolResult is None:
+        try:
+            date_taken = getExifToolVideoDate(filePath)
+        except Exception as err:
+            date_taken = ""
+            exifToolIssue = "ExifTool could not read video metadata"
+            exifToolException = err
+    else:
+        date_taken, exifToolIssue, exifToolException = exifToolResult
+    if date_taken:
+        return date_taken
 
     hachoirIssue = "Hachoir found no usable creation date"
     try:
@@ -299,24 +397,30 @@ def getVideoExif(filePath):
 
 
 # extracts dates from the media files. We retrive creation date, modification and date taken
-def get_dates(filePath, fileName):
+def get_dates(filePath, fileName, videoExifResult=None):
     dates = {}
     # logger = logging.getLogger(loggerName)
     # print(filePath)
     #dates["creation_date"]  = datetime.datetime.strptime(time.ctime(os.path.getctime(filePath)), "%c")
     #dates["modification_date"]  = datetime.datetime.strptime(time.ctime(os.path.getmtime(filePath)), "%c")
     #codex suggested changes to above two lines
-    # Some files or filesystem providers can reject timestamp queries on Windows.
-    # Keep processing the file and record which timestamp could not be read.
-    for dateKey, timestampGetter in (
-        ("creation_date", os.path.getctime),
-        ("modification_date", os.path.getmtime),
-    ):
-        try:
-            dates[dateKey] = datetime.datetime.fromtimestamp(timestampGetter(filePath))
-        except OSError as err:
-            dates[dateKey] = ""
-            recordFileIssue("get_dates." + dateKey, filePath, "unable to read file timestamp", err=err)
+    # Read both timestamps from one filesystem stat call.
+    try:
+        fileStat = os.stat(filePath)
+    except OSError as err:
+        dates["creation_date"] = ""
+        dates["modification_date"] = ""
+        recordFileIssue("get_dates.timestamps", filePath, "unable to read file timestamps", err=err)
+    else:
+        for dateKey, timestamp in (
+            ("creation_date", fileStat.st_ctime),
+            ("modification_date", fileStat.st_mtime),
+        ):
+            try:
+                dates[dateKey] = datetime.datetime.fromtimestamp(timestamp)
+            except OSError as err:
+                dates[dateKey] = ""
+                recordFileIssue("get_dates." + dateKey, filePath, "unable to convert file timestamp", err=err)
     dates["date_taken"] = ""
    
    # for supported image files lets extract exif information
@@ -328,7 +432,7 @@ def get_dates(filePath, fileName):
         dates["date_taken"] = getHeicExif(filePath)
     # for supported video files lets extract metatdata
     elif fileExtension in videoFormats:
-        dates["date_taken"] = getVideoExif(filePath)
+        dates["date_taken"] = getVideoExif(filePath, videoExifResult)
     #everything else just defaults to creation date
     else:
         statsDict["totalMissingExif"] += 1
@@ -382,8 +486,8 @@ def moveFile(filePath, file, dirName, mediaDateTime, addMediaDateTimeToFolderNam
         targetDir = os.path.join(duplicatesBaseDir, mediaDateTime.strftime("%Y"), monthName, dirName)
     else:
         targetDir = os.path.join(targetBaseDir, mediaDateTime.strftime("%Y"), monthName, dirName)        
-    #create targetDir if it does not exist
-    Path(targetDir).mkdir(parents=True, exist_ok=True)
+    # Avoid repeating the same directory existence checks for every file.
+    ensureTargetDirectory(targetDir)
     #finally create target file name
     target = os.path.join(targetDir,file) 
 
@@ -395,7 +499,7 @@ def moveFile(filePath, file, dirName, mediaDateTime, addMediaDateTimeToFolderNam
             statsDict["totalDuplicates"] += 1
             #file already exists. Try moving it to duplicates folder
             targetDir = os.path.join(duplicatesBaseDir, mediaDateTime.strftime("%Y"), monthName, dirName)
-            Path(targetDir).mkdir(parents=True, exist_ok=True)
+            ensureTargetDirectory(targetDir)
             target = os.path.join(targetDir, file)  
             moveSuccess, errorCode = checkAndMoveFile(filePath, target)
             if not moveSuccess:
@@ -413,6 +517,13 @@ def moveFile(filePath, file, dirName, mediaDateTime, addMediaDateTimeToFolderNam
                         )
 
     return moveSuccess
+
+
+def ensureTargetDirectory(targetDir):
+    key = os.path.normcase(os.path.abspath(os.fspath(targetDir)))
+    if key not in targetDirectoryCache:
+        Path(targetDir).mkdir(parents=True, exist_ok=True)
+        targetDirectoryCache.add(key)
 
 # generic date comparer method. It will compare dates in MM/DD format by default
 # if includeYearsInComparison set to True it will use the date format YYYY/MM/DD 
@@ -562,42 +673,72 @@ def removeEmptyDirs(sourceDir):
 
 
 
-# Runs through all the files in a given source directory and processes it one by one    
-def processMedia(configFile, useConfigFile):
+# Process a bounded group at a time so video dates can be read in ExifTool batches.
+def processMediaBatch(mediaFiles, useConfigFile):
+    videoPaths = [
+        filePath for root, file, filePath in mediaFiles
+        if os.path.splitext(file)[1][1:].lower() in videoFormats
+    ]
+    videoExifResults = getExifToolVideoDates(videoPaths)
 
-     for root, subdirs, files in os.walk(sourceDir):
+    for root, file, filePath in mediaFiles:
+        statsDict["totalFilesProcessed"] += 1
+        fileExtension = os.path.splitext(file)[1][1:].lower()
+        videoExifResult = None
+        if fileExtension in videoFormats:
+            key = os.path.normcase(os.path.abspath(filePath))
+            videoExifResult = videoExifResults.get(key)
+        try:
+            metadataStarted = time.perf_counter()
+            try:
+                dates = get_dates(filePath, file, videoExifResult)
+            finally:
+                statsDict["dateMetadataSeconds"] += time.perf_counter() - metadataStarted
+
+            sortStarted = time.perf_counter()
+            try:
+                if useConfigFile:
+                    result = moveBySpecialDay(root, file, filePath, dates)
+                    if result is not None:
+                        if result:
+                            statsDict["totalSortedOnSpecialDate"] += 1
+                        continue
+                    result = moveByRecurringDay(root, file, filePath, dates)
+                    if result is not None:
+                        if result:
+                            statsDict["totalSortedOnRecurringDate"] += 1
+                        continue
+                    result = sortOnRange(root, file, filePath, dates)
+                    if result is not None:
+                        if result:
+                            statsDict["totalSortedOnRange"] += 1
+                        continue
+                if sortByDate(root, file, filePath, dates):
+                    statsDict["totalSortedOnDate"] += 1
+            finally:
+                statsDict["sortMoveSeconds"] += time.perf_counter() - sortStarted
+        except Exception as err:
+            recordFileIssue("processMedia", filePath, "unexpected error while processing file", err=err)
+
+
+# Runs through the source in bounded batches to cap memory use.
+def processMedia(configFile, useConfigFile):
+    mediaFiles = []
+    for root, subdirs, files in os.walk(sourceDir):
         statsDict["totalDirProcessed"] += len(subdirs)
-        # Do not revisit output files when the target is inside the source tree.
+        # Do not revisit output files when the target is nested under the source.
         subdirs[:] = [directory for directory in subdirs
                       if not isPathWithin(os.path.join(root, directory), targetBaseDir)]
         for file in files:
             filePath = os.path.join(root, file)
-            if filePath != configFile:
-                statsDict["totalFilesProcessed"] += 1
-                try:
-                    dates = get_dates(filePath, file)
-                    #print(file)
-                    #print(dates)
-                    if useConfigFile:
-                        result = moveBySpecialDay(root, file, filePath, dates)
-                        if result is not None:
-                            if result:
-                                statsDict["totalSortedOnSpecialDate"] += 1
-                            continue
-                        result = moveByRecurringDay(root, file, filePath, dates)
-                        if result is not None:
-                            if result:
-                                statsDict["totalSortedOnRecurringDate"] += 1
-                            continue
-                        result = sortOnRange(root, file, filePath, dates)
-                        if result is not None:
-                            if result:
-                                statsDict["totalSortedOnRange"] += 1
-                            continue
-                    if sortByDate(root, file, filePath, dates):
-                        statsDict["totalSortedOnDate"] += 1
-                except Exception as err:
-                    recordFileIssue("processMedia", filePath, "unexpected error while processing file", err=err)
+            if filePath == configFile:
+                continue
+            mediaFiles.append((root, file, filePath))
+            if len(mediaFiles) >= mediaBatchSize:
+                processMediaBatch(mediaFiles, useConfigFile)
+                mediaFiles.clear()
+    if mediaFiles:
+        processMediaBatch(mediaFiles, useConfigFile)
 
 
 def isPathWithin(path, parent):
@@ -766,6 +907,11 @@ def init():
     "endTime" : 0,
     "totalFilesProcessed": 0,
     "totalDirProcessed":0,
+    "totalVideoFiles": 0,
+    "exifToolBatchCount": 0,
+    "exifToolSeconds": 0.0,
+    "dateMetadataSeconds": 0.0,
+    "sortMoveSeconds": 0.0,
     "totalFailures" : 0,
     "totalMoveSuccess" : 0,
     "totalMoveFailed" : 0,
@@ -804,6 +950,24 @@ def printStatistics():
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
 
     msg = "total files processed - {0}".format(statsDict["totalFilesProcessed"])
+    print(msg)
+    logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
+
+    msg = "video files processed - {0}; ExifTool batches - {1}".format(
+        statsDict["totalVideoFiles"], statsDict["exifToolBatchCount"]
+    )
+    print(msg)
+    logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
+
+    msg = "ExifTool batch time (seconds) - {0:.2f}".format(statsDict["exifToolSeconds"])
+    print(msg)
+    logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
+
+    msg = "per-file stat and metadata time (seconds) - {0:.2f}".format(statsDict["dateMetadataSeconds"])
+    print(msg)
+    logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
+
+    msg = "sorting and move time (seconds) - {0:.2f}".format(statsDict["sortMoveSeconds"])
     print(msg)
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
 
