@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Read video metadata in batches of up to 100 files per ExifTool launch, cache the ExifTool path and output directories, and use one `os.stat()` call for both filesystem timestamps. Report stage timings to compare future large runs.
 - Use ExifTool first to read MOV/MP4 creation dates, with Hachoir as a fallback. ExifTool is discovered on `PATH` or in the per-user Windows install directory.
 - Convert filesystem timestamps directly and continue when Windows cannot read a file timestamp; retain the failure reason for the final report.
 - Make file move success/failure flow back to the sorting logic so failed moves are not counted as successfully sorted.
