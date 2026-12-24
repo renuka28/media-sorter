@@ -368,10 +368,12 @@ def moveFile(filePath, file, dirName, mediaDateTime, addMediaDateTimeToFolderNam
 
     dirName = dirName.strip()
     if(addMediaDateTimeToFolderName):
-       dirName =  mediaDateTime.strftime(dateFormat) + " " + dirName
+       datePrefix = mediaDateTime.strftime(dateFormat)
+       dirName = datePrefix + (" " + dirName if dirName else "")
 
-    if additionalFolderPrefix != "":
-        dirName = additionalFolderPrefix + " " + dirName
+    additionalFolderPrefix = additionalFolderPrefix.strip()
+    if additionalFolderPrefix:
+        dirName = additionalFolderPrefix + (" " + dirName if dirName else "")
     # if the file is the file which was sorted earlier by us as duplicate, then move it to 
     # duplicates folder again
     monthName = mediaDateTime.strftime("%m") + "-" + mediaDateTime.strftime("%b")
