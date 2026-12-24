@@ -16,6 +16,7 @@
 - Preserve CSV event names as entered, including spaces and capitalization; separate the date prefix from the event with a space. Format date-range prefixes with `to` and spaces.
 - Accept full year-bearing date values in `recurringDay` CSV rows while continuing to match those entries every year by month and day.
 - Replace machine-specific fallback paths in the sorter with generic local paths; leave the separate media-info test helper out of public changes because it contains a user-specific path.
+- Avoid trailing spaces in destination folders when a recurring or special-day CSV row has a blank `dirName`; use the date or range prefix by itself.
 
 ### Runtime setup
 
