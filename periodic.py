@@ -8,8 +8,7 @@ def periodic_task(interval, times = -1):
             stop = threading.Event()
             def inner_wrap():
                 i = 0
-                while i != times and not stop.isSet():
-                    stop.wait(interval)
+                while i != times and not stop.wait(interval):
                     function(*args, **kwargs)
                     i += 1
 

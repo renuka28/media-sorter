@@ -1,4 +1,4 @@
-import os, os.path, time, sys, datetime, csv, time, uuid, pprint, json, shutil, subprocess
+import os, os.path, time, sys, datetime, csv, time, uuid, pprint, json, shutil, subprocess, errno
 from functools import lru_cache
 from os import close, error, stat
 from PIL import Image
@@ -362,6 +362,8 @@ def getVideoExif(filePath, exifToolResult=None):
     else:
         date_taken, exifToolIssue, exifToolException = exifToolResult
     if date_taken:
+        if "videoExifToolDateCount" in statsDict:
+            statsDict["videoExifToolDateCount"] += 1
         return date_taken
 
     hachoirIssue = "Hachoir found no usable creation date"
@@ -372,6 +374,8 @@ def getVideoExif(filePath, exifToolResult=None):
                 metadata = extractMetadata(parser)
             date_taken = metadata.get('creation_date') if metadata else None
             if date_taken and date_taken != datetime.datetime(1904, 1, 1):
+                if "videoHachoirDateCount" in statsDict:
+                    statsDict["videoHachoirDateCount"] += 1
                 return date_taken - UTC_OFFSET_TIMEDELTA
             if date_taken == datetime.datetime(1904, 1, 1):
                 hachoirIssue = "Hachoir returned invalid creation date 1904-01-01"
@@ -388,6 +392,8 @@ def getVideoExif(filePath, exifToolResult=None):
         hachoirException = None
 
     statsDict["totalMissingExif"] += 1
+    if "videoNoDateCount" in statsDict:
+        statsDict["videoNoDateCount"] += 1
     recordFileIssue(
         "getVideoExif", filePath,
         exifToolIssue + "; " + hachoirIssue,
@@ -663,13 +669,21 @@ def sortByDate(root, file, filePath, dates):
 
 
 def removeEmptyDirs(sourceDir):
-    folders = sorted(list(os.walk(sourceDir))[1:],reverse=True)
-    for folder in folders:
+    removed = 0
+    errors = 0
+    sourcePath = os.path.normcase(os.path.abspath(os.fspath(sourceDir)))
+    for root, subdirs, files in os.walk(sourceDir, topdown=False):
+        rootPath = os.path.normcase(os.path.abspath(root))
+        if rootPath == sourcePath or isPathWithin(root, targetBaseDir):
+            continue
         try:
-            os.rmdir(folder[0])
-            logger.info(formatMessage("INFORMATION", "removeEmptyDirs", folder[0], "", "Empty folder deleted"))
-        except OSError as error:
-            logFailure("removeEmptyDirs", folder[0], "cannot remove directory", err=error)
+            os.rmdir(root)
+            removed += 1
+        except OSError as err:
+            # Nonempty directories are expected when files remain in the source.
+            if err.errno not in (errno.ENOTEMPTY, errno.EEXIST) and getattr(err, "winerror", None) not in (145, 183):
+                errors += 1
+    return removed, errors
 
 
 
@@ -684,6 +698,10 @@ def processMediaBatch(mediaFiles, useConfigFile):
     for root, file, filePath in mediaFiles:
         statsDict["totalFilesProcessed"] += 1
         fileExtension = os.path.splitext(file)[1][1:].lower()
+        extensionLabel = fileExtension or "[no extension]"
+        statsDict["fileTypeCounts"][extensionLabel] = (
+            statsDict["fileTypeCounts"].get(extensionLabel, 0) + 1
+        )
         videoExifResult = None
         if fileExtension in videoFormats:
             key = os.path.normcase(os.path.abspath(filePath))
@@ -910,8 +928,16 @@ def init():
     "totalVideoFiles": 0,
     "exifToolBatchCount": 0,
     "exifToolSeconds": 0.0,
+    "videoExifToolDateCount": 0,
+    "videoHachoirDateCount": 0,
+    "videoNoDateCount": 0,
     "dateMetadataSeconds": 0.0,
     "sortMoveSeconds": 0.0,
+    "fileTypeCounts": {},
+    "leftoverScanSeconds": 0.0,
+    "cleanupSeconds": 0.0,
+    "emptyDirsRemoved": 0,
+    "cleanupDirectoryErrors": 0,
     "totalFailures" : 0,
     "totalMoveSuccess" : 0,
     "totalMoveFailed" : 0,
@@ -942,7 +968,9 @@ def getExecutionTime(endTime=""):
     return ("%d:%d:%d" % (hours, mins, secs))
 
 def printStatistics():
-    
+    statsDict["endTime"] = timeit.default_timer()
+    elapsedSeconds = max(statsDict["endTime"] - statsDict["startTime"], 0.001)
+
     # print("\nHere are the statsDict ... \n",statsDict, "\n")
     print()
     msg = "total directories processed - {0}".format(statsDict["totalDirProcessed"])
@@ -950,6 +978,20 @@ def printStatistics():
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
 
     msg = "total files processed - {0}".format(statsDict["totalFilesProcessed"])
+    print(msg)
+    logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
+
+    extensions = ", ".join(
+        "{0}: {1}".format(extension, count)
+        for extension, count in sorted(statsDict["fileTypeCounts"].items())
+    ) or "none"
+    msg = "files by extension - {0}".format(extensions)
+    print(msg)
+    logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
+
+    msg = "average processing rate (files/second) - {0:.2f}".format(
+        statsDict["totalFilesProcessed"] / elapsedSeconds
+    )
     print(msg)
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
 
@@ -963,11 +1005,28 @@ def printStatistics():
     print(msg)
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
 
+    msg = "video dates: ExifTool {0}; Hachoir fallback {1}; unavailable {2}".format(
+        statsDict["videoExifToolDateCount"], statsDict["videoHachoirDateCount"],
+        statsDict["videoNoDateCount"]
+    )
+    print(msg)
+    logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
+
     msg = "per-file stat and metadata time (seconds) - {0:.2f}".format(statsDict["dateMetadataSeconds"])
     print(msg)
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
 
     msg = "sorting and move time (seconds) - {0:.2f}".format(statsDict["sortMoveSeconds"])
+    print(msg)
+    logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
+
+    msg = "leftover scan time (seconds) - {0:.2f}".format(statsDict["leftoverScanSeconds"])
+    print(msg)
+    logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
+
+    msg = "empty source directories removed - {0}; cleanup errors - {1}; cleanup time (seconds) - {2:.2f}".format(
+        statsDict["emptyDirsRemoved"], statsDict["cleanupDirectoryErrors"], statsDict["cleanupSeconds"]
+    )
     print(msg)
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
 
@@ -1007,7 +1066,6 @@ def printStatistics():
     print(msg)
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))
 
-    statsDict["endTime"] = timeit.default_timer()
     msg = "total exeuction time (HH:MM:SS) - {0} ".format(getExecutionTime())
     print(msg)
     logger.info(formatMessage("SUCCESS", "printStatistics", msg, "", ""))  
@@ -1044,33 +1102,39 @@ if __name__ == "__main__":
     configFile, useConfigFile = readConfiguration()
     
     # process all media files
-    printProgressStatus()
-    
-    
-    if profile:
-        import cProfile, pstats
-        profiler = cProfile.Profile()
-        profiler.enable()
-        processMedia(configFile, useConfigFile)
-        profiler.disable()
-        stats = pstats.Stats(profiler).sort_stats('tottime')
-        # stats.strip_dirs()
-        stats.dump_stats('profile_data')        
-        stats.print_stats()   
-    else:
-        processMedia(configFile, useConfigFile)
+    progressStop = printProgressStatus()
+    try:
+        if profile:
+            import cProfile, pstats
+            profiler = cProfile.Profile()
+            profiler.enable()
+            processMedia(configFile, useConfigFile)
+            profiler.disable()
+            stats = pstats.Stats(profiler).sort_stats('tottime')
+            # stats.strip_dirs()
+            stats.dump_stats('profile_data')
+            stats.print_stats()
+        else:
+            processMedia(configFile, useConfigFile)
+    finally:
+        progressStop.set()
+        print()
 
     # Count and report actual files still in the source, rather than move attempts.
+    leftoverScanStarted = time.perf_counter()
     leftoverFiles = collectLeftoverFiles(sourceDir, configFile)
+    statsDict["leftoverScanSeconds"] = time.perf_counter() - leftoverScanStarted
     statsDict["totalFailures"] = len(leftoverFiles)
     statsDict["totalMoveFailed"] = len(leftoverFiles)
+
+    cleanupStarted = time.perf_counter()
+    statsDict["emptyDirsRemoved"], statsDict["cleanupDirectoryErrors"] = removeEmptyDirs(sourceDir)
+    statsDict["cleanupSeconds"] = time.perf_counter() - cleanupStarted
 
     #print statistics
     printStatistics()
     # Print and log the detailed leftover list after the standard statistics.
     printLeftoverSummary(leftoverFiles)
-    #remove all empty source folders
-    removeEmptyDirs(sourceDir)
     #copy configfile to target directory so we know what configuration was used to sort media
     configInTargetDir = os.path.join(targetBaseDir, configFileName)
     open(configInTargetDir, 'wb').write(open(configFile, 'rb').read())
